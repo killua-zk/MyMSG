@@ -23,6 +23,8 @@ class Receiver:
         self._socket = None
         self._thread = None
         self.on_file = None
+        self.on_file_progress = None
+        self.on_file_error = None
 
     def start(self):
         if self._running.is_set():
@@ -103,7 +105,19 @@ class Receiver:
 
                     data = decrypt(MESSAGE_KEY, nonce, ciphertext, tag)
                 elif packet_type == FILE_PREFIX:
-                    path = receive_file(conn)
+                    try:
+                        path = receive_file(
+                            conn,
+                            progress=(
+                                (lambda received, total: self.on_file_progress(
+                                    received, total, address
+                                )) if self.on_file_progress else None
+                            ),
+                        )
+                    except (OSError, ValueError) as error:
+                        if self.on_file_error:
+                            self.on_file_error(str(error), address)
+                        return
 
                     if self.on_file:
                         self.on_file(path, address)

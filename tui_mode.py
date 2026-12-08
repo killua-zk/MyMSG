@@ -36,9 +36,13 @@ class Interface:
         self.status = "Starting..."
         self.running = True
         self.pending_request = None
+        self.file_cancel = None
 
         self.receiver.on_message = self.network_message
         self.receiver.on_request = self.network_request
+        self.receiver.on_file = self.network_file
+        self.receiver.on_file_progress = self.network_file_progress
+        self.receiver.on_file_error = self.network_file_error
 
         self.discovery.start()
         self.receiver.start()
@@ -83,14 +87,36 @@ class Interface:
         self.status = f"Sending to {host}..."
 
     def send_file_async(self, host, path):
+        cancel_event = threading.Event()
+        self.file_cancel = cancel_event
+        self.status = f"Sending {os.path.basename(path)}… press X to cancel"
+
         def worker():
             try:
-                send_file(host, path)
+                send_file(
+                    host,
+                    path,
+                    progress=lambda sent, total: self.events.put(
+                        ("file_progress_out", path, sent, total)
+                    ),
+                    cancel_event=cancel_event,
+                )
                 self.events.put(("file_sent", host, path, None))
             except Exception as error:
                 self.events.put(("file_sent", host, path, str(error)))
+            finally:
+                self.file_cancel = None
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def network_file(self, path, address):
+        self.events.put(("file_received", path, address[0]))
+
+    def network_file_progress(self, received, total, address):
+        self.events.put(("file_progress_in", address[0], received, total))
+
+    def network_file_error(self, error, address):
+        self.events.put(("file_error_in", address[0], error))
 
     # ---------------- State ----------------
 
@@ -128,11 +154,40 @@ class Interface:
 
             elif kind == "file_sent":
                 _, host, path, error = event
+                self.file_cancel = None
 
                 if error:
-                    self.status = f"File transfer failed: {error}"
+                    self.status = (
+                        "File transfer cancelled"
+                        if "cancelled" in error.lower()
+                        else f"File transfer failed: {error}"
+                    )
+                elif self.status.startswith("Sending "):
+                    self.status = f"Sent {os.path.basename(path)} to {host}"
                 else:
                     self.status = f"Sent {os.path.basename(path)} to {host}"
+
+            elif kind == "file_progress_out":
+                _, path, sent, total = event
+                self.status = (
+                    f"Sending {os.path.basename(path)}: "
+                    f"{sent / 1048576:.1f}/{total / 1048576:.1f} MB — X cancels"
+                )
+
+            elif kind == "file_progress_in":
+                _, host, received, total = event
+                self.status = (
+                    f"Receiving from {host}: "
+                    f"{received / 1048576:.1f}/{total / 1048576:.1f} MB"
+                )
+
+            elif kind == "file_received":
+                _, path, host = event
+                self.status = f"Received {os.path.basename(path)} from {host}; saved to {path}"
+
+            elif kind == "file_error_in":
+                _, host, error = event
+                self.status = f"File from {host} failed: {error}"
 
             elif kind == "connected":
                 _, host, accepted, error = event
@@ -426,7 +481,7 @@ class Interface:
         self.put(
             screen, y + 1, 1,
             "TAB: Focus   UP/DOWN: Navigate   ENTER: Select/Send   "
-            "C: Connect   PGUP/PGDN: Scroll   Q: Quit",
+            "C: Connect   F: File   X: Cancel   PGUP/PGDN: Scroll   Q: Quit",
             curses.A_DIM
         )
 
@@ -586,6 +641,11 @@ class Interface:
 
         if key == "\t":
             self.focus = (self.focus + 1) % 3
+            return
+
+        if key in ("x", "X") and self.file_cancel is not None:
+            self.file_cancel.set()
+            self.status = "Cancelling file transfer…"
             return
 
         if key == "\x1b":

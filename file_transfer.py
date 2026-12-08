@@ -44,7 +44,7 @@ def file_hash(path):
     return digest.digest()
 
 
-def send_file(host, path, port=MESSAGE_PORT):
+def send_file(host, path, port=MESSAGE_PORT, progress=None, cancel_event=None):
     """Send an encrypted file to a peer."""
     filename = os.path.basename(path).encode("utf-8")
 
@@ -69,7 +69,12 @@ def send_file(host, path, port=MESSAGE_PORT):
         sock.sendall(header)
 
         with open(path, "rb") as file:
+            sent = 0
+            if progress:
+                progress(0, size)
             while chunk := file.read(CHUNK_SIZE):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("File transfer cancelled")
                 nonce, ciphertext, tag = encrypt(MESSAGE_KEY, chunk)
 
                 frame = (
@@ -80,6 +85,9 @@ def send_file(host, path, port=MESSAGE_PORT):
                 )
 
                 sock.sendall(frame)
+                sent += len(chunk)
+                if progress:
+                    progress(sent, size)
 
         response = read_exact(sock, 1)
 
@@ -104,7 +112,7 @@ def _unique_path(filename):
     return path
 
 
-def receive_file(conn):
+def receive_file(conn, progress=None, cancel_event=None):
     """Receive, decrypt, verify, and save a file."""
     temporary_path = None
 
@@ -126,6 +134,8 @@ def receive_file(conn):
 
         digest = hashlib.sha256()
         received = 0
+        if progress:
+            progress(0, file_size)
 
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -137,6 +147,8 @@ def receive_file(conn):
             temporary_path = temporary.name
 
             while received < file_size:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("File transfer cancelled")
                 frame_length = int.from_bytes(read_exact(conn, 4), "big")
 
                 if not 0 < frame_length <= CHUNK_SIZE:
@@ -159,6 +171,8 @@ def receive_file(conn):
                 temporary.write(plaintext)
                 digest.update(plaintext)
                 received += len(plaintext)
+                if progress:
+                    progress(received, file_size)
 
         if digest.digest() != expected_hash:
             raise ValueError("File integrity check failed")
@@ -171,7 +185,10 @@ def receive_file(conn):
         return destination
 
     except Exception:
-        conn.sendall(TRANSFER_REJECTED)
+        try:
+            conn.sendall(TRANSFER_REJECTED)
+        except OSError:
+            pass
 
         if temporary_path and os.path.exists(temporary_path):
             os.unlink(temporary_path)
